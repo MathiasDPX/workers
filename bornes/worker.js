@@ -29,7 +29,7 @@ function json(data, status = 200, headers = {}) {
     });
 }
 
-async function github(env, path) {
+async function github(env, path, extraHeaders = {}) {
     if (!env.GITHUB_TOKEN) {
         throw new HttpError(500, "GITHUB_TOKEN is not configured",
             "Run `npx wrangler secret put GITHUB_TOKEN` with a fine-grained token that has Actions: read on the repository.");
@@ -41,10 +41,12 @@ async function github(env, path) {
             accept: "application/vnd.github+json",
             "x-github-api-version": "2022-11-28",
             "user-agent": "bornes-releases-worker",
+            ...extraHeaders,
         },
     });
 
-    if (response.ok) {
+    // 416 is a normal answer to an out-of-range request, not a GitHub failure.
+    if (response.ok || response.status === 416) {
         return response;
     }
     if (response.status === 401 || response.status === 403) {
@@ -112,14 +114,75 @@ async function serveApk(request, env, kind, ctx) {
             "The CI run may still be in progress: the artifact shows up once the job uploads it.");
     }
 
+    const headers = apkHeaders(artifact);
+    headers["accept-ranges"] = "bytes";
+
     if (request.method === "HEAD") {
-        return new Response(null, { status: 200, headers: apkHeaders(artifact) });
+        return new Response(null, { status: 200, headers });
     }
 
-    const response = await github(env, `/repos/${OWNER}/${REPO}/actions/artifacts/${artifact.id}/zip`);
+    // APK version readers such as Obtainium do not download the whole file:
+    // they probe with `Range: bytes=0-0` and then read the ZIP tail, the
+    // central directory and the manifest. Forward the Range header upstream and
+    // keep the 206/Content-Range answer, otherwise Obtainium reports
+    // "Can't read version from APK".
+    const range = request.headers.get("range");
+    const response = await github(
+        env,
+        `/repos/${OWNER}/${REPO}/actions/artifacts/${artifact.id}/zip`,
+        range ? { range, "accept-encoding": "identity" } : {},
+    );
+
+    if (response.status === 416) {
+        return new Response(null, {
+            status: 416,
+            headers: {
+                "accept-ranges": "bytes",
+                "content-range": response.headers.get("content-range") ?? `bytes */${artifact.size}`,
+                "cache-control": "no-store",
+            },
+        });
+    }
+
+    if (response.status === 206) {
+        const contentRange = response.headers.get("content-range");
+        if (contentRange) headers["content-range"] = contentRange;
+        const match = /^bytes\s+(\d+)-(\d+)\//i.exec(contentRange ?? "");
+        headers["content-length"] = match
+            ? String(Number(match[2]) - Number(match[1]) + 1)
+            : (response.headers.get("content-length") ?? headers["content-length"]);
+        return new Response(response.body, { status: 206, headers });
+    }
+
+    // GitHub normally answers a Range request with 206. If it ever ignores it,
+    // honour the range ourselves: version readers only need a few small slices.
+    if (range) {
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        const match = /^bytes=(\d+)-(\d+)$/.exec(range.trim());
+        if (!match) {
+            headers["content-length"] = String(bytes.length);
+            return new Response(bytes, { status: 200, headers });
+        }
+        const start = Number(match[1]);
+        const end = Math.min(Number(match[2]), bytes.length - 1);
+        if (start >= bytes.length || end < start) {
+            return new Response(null, {
+                status: 416,
+                headers: {
+                    "accept-ranges": "bytes",
+                    "content-range": `bytes */${bytes.length}`,
+                    "cache-control": "no-store",
+                },
+            });
+        }
+        const slice = bytes.subarray(start, end + 1);
+        headers["content-range"] = `bytes ${start}-${end}/${bytes.length}`;
+        headers["content-length"] = String(slice.length);
+        return new Response(slice, { status: 206, headers });
+    }
 
     // Stream the body
-    return new Response(response.body, { status: 200, headers: apkHeaders(artifact) });
+    return new Response(response.body, { status: 200, headers });
 }
 
 function escapeHtml(value) {
